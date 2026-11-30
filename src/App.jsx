@@ -8,6 +8,10 @@ import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   sendEmailVerification,
+  sendPasswordResetEmail,
+  setPersistence,
+  browserLocalPersistence,
+  browserSessionPersistence,
   signOut,
 } from "firebase/auth";
 import {
@@ -691,7 +695,7 @@ const LoadingSpinner = () => (
     </div>
   </>
 );
-const LoginView = ({ setView, onLogin }) => {
+const LoginView = ({ setView, onLogin, onReset }) => {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const handleSubmit = (e) => {
@@ -709,6 +713,8 @@ const LoginView = ({ setView, onLogin }) => {
         <div style={styles.inputGroup}>
           <input
             type="email"
+            aria-label="Email"
+            autoComplete="username"
             style={styles.inputField}
             placeholder="Email"
             value={email}
@@ -719,6 +725,8 @@ const LoginView = ({ setView, onLogin }) => {
         <div style={styles.inputGroup}>
           <input
             type="password"
+            aria-label="Password"
+            autoComplete="current-password"
             style={styles.inputField}
             placeholder="Password"
             value={password}
@@ -730,6 +738,7 @@ const LoginView = ({ setView, onLogin }) => {
           Login
         </button>
       </form>
+      <button type="button" style={{ ...styles.switchViewLink, background: 'none', border: 0, width: '100%' }} onClick={() => onReset(email)}>Forgot password?</button>
       <div style={styles.switchViewLink} onClick={() => setView("register")}>
         Don't have an account? Register here
       </div>
@@ -934,6 +943,8 @@ const RegisterView = ({ setView, onRegister }) => {
               type="email"
               style={styles.inputField}
               placeholder="College Email ID"
+              aria-label="Registration email"
+              autoComplete="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               required
@@ -944,6 +955,9 @@ const RegisterView = ({ setView, onRegister }) => {
               type="password"
               style={styles.inputField}
               placeholder="Password"
+              aria-label="New password"
+              autoComplete="new-password"
+              minLength={6}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               required
@@ -1004,13 +1018,18 @@ const EmailVerificationView = ({ setView, email }) => (
 );
 
 const ProfileSetupView = ({ user, onProfileComplete }) => {
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
   const [fullName, setFullName] = useState("");
   const [hostel, setHostel] = useState("");
   const [roomNumber, setRoomNumber] = useState("");
   const [phoneNumber, setPhoneNumber] = useState("");
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (saving) return;
     if (!fullName || !hostel || !roomNumber || !phoneNumber) return;
+    setSaving(true);
+    setSaveError('');
     try {
       await setDoc(
         doc(db, "users", user.uid),
@@ -1028,13 +1047,16 @@ const ProfileSetupView = ({ user, onProfileComplete }) => {
       );
       onProfileComplete();
     } catch (error) {
-      console.error("Error updating profile:", error);
+      setSaveError('Your profile could not be saved. Check your connection and try again.');
+    } finally {
+      setSaving(false);
     }
   };
   return (
     <div style={styles.authPage}>
       <div style={styles.card}>
         <h2 style={styles.formTitle}>Complete Your Profile</h2>
+        {saveError && <p role="alert" style={styles.errorMessage}>{saveError}</p>}
         <p style={{ ...styles.p, textAlign: "center", marginBottom: "2rem" }}>
           Welcome! We need a few more details to get you started.
         </p>
@@ -1086,8 +1108,8 @@ const ProfileSetupView = ({ user, onProfileComplete }) => {
               required
             />
           </div>
-          <button type="submit" style={styles.btn}>
-            Save Profile
+          <button type="submit" style={styles.btn} disabled={saving}>
+            {saving ? 'Saving profile…' : 'Save Profile'}
           </button>
         </form>
       </div>
@@ -2729,126 +2751,156 @@ function RhinocartDashboard({ user, onLogout, profile }) {
   );
 }
 
+
+const normaliseEmail = (value) => value.trim().toLowerCase();
+const authMessage = (err) => ({
+  'auth/invalid-credential': 'Email or password is incorrect. Try again or reset your password.',
+  'auth/wrong-password': 'Email or password is incorrect. Try again or reset your password.',
+  'auth/user-not-found': 'Email or password is incorrect. Try again or reset your password.',
+  'auth/invalid-email': 'Enter a valid email address.',
+  'auth/email-already-in-use': 'This email already has an account. Log in or reset your password.',
+  'auth/weak-password': 'Choose a password with at least 6 characters.',
+  'auth/too-many-requests': 'Too many attempts. Please wait a few minutes and try again.',
+  'auth/network-request-failed': 'Could not connect. Check your internet connection and try again.',
+  'auth/user-disabled': 'This account is disabled. Please contact support.',
+  'auth/operation-not-allowed': 'Email sign-in is temporarily unavailable. Please contact support.',
+})[err?.code] || 'Something went wrong. Please try again.';
+
 export default function App() {
-  const [view, setView] = useState("login");
+  const [view, setView] = useState('login');
   const [user, setUser] = useState(null);
   const [userProfile, setUserProfile] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [registrationEmail, setRegistrationEmail] = useState("");
+  const [booting, setBooting] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [resetEmail, setResetEmail] = useState('');
+  const [resendAt, setResendAt] = useState(0);
+  const operation = useRef(false);
+
   useEffect(() => {
-    const unsubAuth = onAuthStateChanged(auth, (currentUser) => {
-      if (!currentUser) {
-        setUser(null);
-        setUserProfile(null);
-        setLoading(false);
+    let disposed = false;
+    let stopProfile = () => {};
+    let epoch = 0;
+    let timer;
+    const stopAuth = onAuthStateChanged(auth, (currentUser) => {
+      const run = ++epoch;
+      stopProfile();
+      clearTimeout(timer);
+      setUserProfile(null);
+      setUser(currentUser);
+      if (!currentUser || !currentUser.emailVerified) {
+        setBooting(false);
         return;
       }
-      const unsubProfile = onSnapshot(
-        doc(db, "users", currentUser.uid),
-        async (userDoc) => {
-          await currentUser.reload();
-          if (currentUser.emailVerified) {
-            if (userDoc.exists() && userDoc.data().profileComplete) {
-              setUserProfile(userDoc.data());
-              setUser(currentUser);
-            } else {
-              setUser(currentUser);
-              setUserProfile({ profileComplete: false });
-            }
-          } else {
-            await signOut(auth);
-            setError("Please verify your email.");
-            setUser(null);
-            setUserProfile(null);
-          }
-          setLoading(false);
-        },
-        (error) => {
-          console.error("Error fetching profile:", error);
-          setUser(currentUser);
-          setUserProfile({ profileComplete: false });
-          setLoading(false);
-        },
-      );
-      return () => unsubProfile();
+      setBooting(true);
+      timer = setTimeout(() => {
+        if (!disposed && epoch === run) {
+          setError('Your profile is taking too long to load. Check your connection and retry.');
+          setBooting(false);
+        }
+      }, 15000);
+      stopProfile = onSnapshot(doc(db, 'users', currentUser.uid), (snapshot) => {
+        if (disposed || epoch !== run) return;
+        clearTimeout(timer);
+        setUserProfile(snapshot.exists() ? snapshot.data() : { profileComplete: false });
+        setError('');
+        setBooting(false);
+      }, () => {
+        if (disposed || epoch !== run) return;
+        clearTimeout(timer);
+        setError('We could not load your profile. Please retry. Your account is still signed in.');
+        setBooting(false);
+      });
+    }, () => {
+      if (!disposed) {
+        setError('We could not restore your session. Please reload and try again.');
+        setBooting(false);
+      }
     });
-    return () => unsubAuth();
-  }, []);
-  const handleRegister = async (email, password) => {
-    setLoading(true);
-    setError("");
-    try {
-      const cred = await createUserWithEmailAndPassword(auth, email, password);
-      await sendEmailVerification(cred.user);
-      await signOut(auth);
-      setRegistrationEmail(email);
-      setView("emailVerification");
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  };
-  const handleLogin = async (email, password) => {
-    setLoading(true);
-    setError("");
-    try {
-      const userCredential = await signInWithEmailAndPassword(
-        auth,
-        email,
-        password,
-      );
-      await userCredential.user.reload();
-      if (!auth.currentUser.emailVerified) {
-        await signOut(auth);
-        setError("Please verify your email before logging in.");
-      }
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  };
-  const handleLogout = async () => {
-    await signOut(auth);
-  };
-  const handleProfileComplete = () => {};
+    return () => { disposed = true; ++epoch; stopProfile(); stopAuth(); clearTimeout(timer); };
+  }, [revision]);
 
-  const renderContent = () => {
-    if (loading) return <LoadingSpinner />;
-    if (user) {
-      if (userProfile && userProfile.profileComplete) {
-        return (
-          <RhinocartDashboard
-            user={user}
-            onLogout={handleLogout}
-            profile={userProfile}
-          />
-        );
-      } else {
-        return (
-          <ProfileSetupView
-            user={user}
-            onProfileComplete={handleProfileComplete}
-          />
-        );
-      }
-    }
-    return (
-      <div style={styles.authPage}>
-        {error && <div style={styles.errorMessage}>{error}</div>}
-        {view === "login" && (
-          <LoginView setView={setView} onLogin={handleLogin} />
-        )}
-        {view === "register" && (
-          <RegisterView setView={setView} onRegister={handleRegister} />
-        )}
-        {view === "emailVerification" && (
-          <EmailVerificationView setView={setView} email={registrationEmail} />
-        )}
-      </div>
-    );
+  const perform = async (action) => {
+    if (operation.current) return;
+    operation.current = true;
+    setBusy(true); setError(''); setNotice('');
+    try { await action(); } catch (err) { setError(authMessage(err)); }
+    finally { operation.current = false; setBusy(false); }
   };
-  return <div style={styles.appContainer}>{renderContent()}</div>;
+  const persist = async () => {
+    try { await setPersistence(auth, browserLocalPersistence); }
+    catch { await setPersistence(auth, browserSessionPersistence); }
+  };
+  const switchView = (next) => { setError(''); setNotice(''); setView(next); };
+  const login = (email, password) => perform(async () => {
+    await persist();
+    // The auth listener owns routing. Do not reload/sign out concurrently here.
+    await signInWithEmailAndPassword(auth, normaliseEmail(email), password);
+  });
+  const register = (email, password) => perform(async () => {
+    await persist();
+    const credential = await createUserWithEmailAndPassword(auth, normaliseEmail(email), password);
+    try {
+      await sendEmailVerification(credential.user);
+      setNotice('Verification email sent. Check your inbox and spam folder.');
+      setResendAt(Date.now() + 60000);
+    } catch (err) {
+      setError('Your account was created, but the email could not be sent. Use Resend verification email below.');
+    }
+  });
+  const checkVerification = () => perform(async () => {
+    const current = auth.currentUser;
+    if (!current) return;
+    await current.reload();
+    if (!current.emailVerified) { setNotice('Not verified yet. Open the latest verification email, then check again.'); return; }
+    await current.getIdToken(true);
+    setRevision((value) => value + 1);
+  });
+  const resend = () => perform(async () => {
+    if (Date.now() < resendAt) { setNotice('Please wait one minute between verification emails.'); return; }
+    if (!auth.currentUser) return;
+    await sendEmailVerification(auth.currentUser);
+    setResendAt(Date.now() + 60000);
+    setNotice('Verification email sent. Use the newest email and check spam.');
+  });
+  const logout = () => perform(async () => { await signOut(auth); switchView('login'); });
+  const reset = (event) => {
+    event.preventDefault();
+    perform(async () => {
+      try { await sendPasswordResetEmail(auth, normaliseEmail(resetEmail)); }
+      catch (err) { if (err.code !== 'auth/user-not-found') throw err; }
+      setNotice('If an account exists for this email, a password reset link has been sent. Check your inbox and spam folder.');
+    });
+  };
+
+  let content;
+  if (user && !user.emailVerified) {
+    content = <div style={styles.card}>
+      <h1 style={styles.formTitle}>Verify your email</h1>
+      <p style={styles.p}>Open the verification email for <strong>{user.email}</strong>, then return here. Your account is saved.</p>
+      <button style={styles.btn} onClick={checkVerification}>I have verified my email</button>
+      <button style={{ ...styles.btn, marginTop: 12 }} onClick={resend}>Resend verification email</button>
+      <button style={{ ...styles.switchViewLink, border: 0, background: 'none' }} onClick={logout}>Use another account</button>
+    </div>;
+  } else if (user && userProfile?.profileComplete) {
+    content = <RhinocartDashboard user={user} profile={userProfile} onLogout={logout} />;
+  } else if (user && userProfile) {
+    content = <ProfileSetupView user={user} onProfileComplete={() => setRevision((n) => n + 1)} />;
+  } else if (user) {
+    content = <div style={styles.card}><h1 style={styles.formTitle}>Reconnect your profile</h1><button style={styles.btn} onClick={() => setRevision((n) => n + 1)}>Retry loading profile</button><button style={styles.switchViewLink} onClick={logout}>Sign out</button></div>;
+  } else if (view === 'reset') {
+    content = <div style={styles.card}><h1 style={styles.formTitle}>Reset your password</h1><p style={styles.p}>Enter the email you used to register with RhinoCart.</p><form onSubmit={reset}><input style={styles.inputField} type="email" aria-label="Reset email" autoComplete="email" required value={resetEmail} onChange={(e) => setResetEmail(e.target.value)} /><button style={{ ...styles.btn, marginTop: 16 }} type="submit">Send reset link</button></form><button type="button" style={styles.switchViewLink} onClick={() => switchView('login')}>Back to login</button></div>;
+  } else if (view === 'register') {
+    content = <RegisterView setView={switchView} onRegister={register} />;
+  } else {
+    content = <LoginView setView={switchView} onLogin={login} onReset={(email) => { setResetEmail(email); switchView('reset'); }} />;
+  }
+  return <div style={styles.appContainer}>
+    {error && <div role="alert" style={styles.errorMessage}>{error}</div>}
+    {notice && <div role="status" style={styles.infoMessage}>{notice}</div>}
+    {(busy || booting) && <LoadingSpinner />}
+    {!booting && <div style={user?.emailVerified && userProfile?.profileComplete ? {} : styles.authPage}>{content}</div>}
+  </div>;
 }
